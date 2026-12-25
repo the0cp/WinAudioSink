@@ -4,7 +4,7 @@
 
 Play phone audio through your PC’s speakers or headphones. No phone app required.
 
-[**Download for Windows**](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) · Portable EXE · x64 · 288 KiB · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
+**Windows x64** · [Installer](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink-Setup.exe) (186 KiB) · [Portable EXE](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) (288 KiB) · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
 
 <p align="center">
   <img src="images/light.png" width="396" alt="WinAudioSink in light mode showing two paired phones">
@@ -14,7 +14,7 @@ Play phone audio through your PC’s speakers or headphones. No phone app requir
 ## Use your PC as a Bluetooth speaker
 
 1. Pair your phone in Windows Bluetooth settings.
-2. Run `WinAudioSink.exe` and select **Connect** next to your phone.
+2. Open **WinAudioSink** from the Start menu or run the portable EXE. Select **Connect** next to your phone.
 3. Play music or a video. If needed, select your PC as the phone’s media output.
 
 Hide the panel and keep listening. Switch phones or reconnect from the system tray. If your phone reconnects but stays silent, WinAudioSink automatically tries to restore playback on supported devices.
@@ -32,6 +32,6 @@ WinAudioSink is a native Win32 app built with C++/WinRT. Install Visual Studio 2
 pwsh -File .\build.ps1
 ```
 
-Run `dist\WinAudioSink.exe`.
+Run `dist\WinAudioSink.exe`. To package the installer and generate SHA-256 checksums, add [NSIS 3](https://nsis.sourceforge.io/Download/) to your PATH and run `pwsh -File .\tools\package.ps1`.
 
 </details>
