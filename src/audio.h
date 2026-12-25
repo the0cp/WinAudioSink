@@ -1,4 +1,5 @@
 #pragma once
+#include "recovery.h"
 #include <windows.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Devices.Enumeration.h>
@@ -34,6 +35,7 @@ class Receiver {
     winrt::fire_and_forget connect(winrt::hstring id);
 
   private:
+    AudioRecovery recovery;
     winrt::Windows::System::DispatcherQueue queue{nullptr};
     winrt::Windows::Devices::Enumeration::DeviceWatcher watcher{nullptr};
     winrt::Windows::Media::Audio::AudioPlaybackConnection connection{nullptr};

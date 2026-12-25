@@ -11,9 +11,9 @@ try {
     & .\tools\icon.ps1 -Directory "$PSScriptRoot\build"
     rc.exe /nologo /fo build\app.res src\app.rc
     if ($LASTEXITCODE) { throw 'Resource compilation failed.' }
-    $receiver = if ($DeviceFixture) { 'tests\devices.cpp' } else { 'src\audio.cpp' }
+    $receiver = if ($DeviceFixture) { 'tests\devices.cpp' } else { 'src\audio.cpp', 'src\recovery.cpp' }
     $executable = if ($DeviceFixture) { 'build\ReceiverFixture.exe' } else { 'dist\WinAudioSink.exe' }
-    cl.exe /nologo /std:c++20 /permissive- /EHsc /utf-8 /W4 /O1 /MT /Gy /MP /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Fo:build\ src\main.cpp $receiver build\app.res "/Fe:$executable" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF windowsapp.lib CoreMessaging.lib user32.lib shell32.lib gdi32.lib gdiplus.lib advapi32.lib dwmapi.lib ole32.lib comctl32.lib
+    cl.exe /nologo /std:c++20 /permissive- /EHsc /utf-8 /W4 /O1 /MT /Gy /MP /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Fo:build\ src\main.cpp $receiver build\app.res "/Fe:$executable" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF windowsapp.lib CoreMessaging.lib user32.lib shell32.lib gdi32.lib gdiplus.lib advapi32.lib dwmapi.lib ole32.lib comctl32.lib cfgmgr32.lib
     if ($LASTEXITCODE) { throw 'C++ build failed.' }
     Get-Item -LiteralPath $executable | Select-Object FullName,Length
 } finally {

@@ -4,7 +4,7 @@
 
 Play phone audio through your PC’s speakers or headphones. No phone app required.
 
-[**Download for Windows**](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) · Portable EXE · x64 · 280 KiB · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
+[**Download for Windows**](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) · Portable EXE · x64 · 288 KiB · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
 
 <p align="center">
   <img src="images/light.png" width="396" alt="WinAudioSink in light mode showing two paired phones">
@@ -17,7 +17,7 @@ Play phone audio through your PC’s speakers or headphones. No phone app requir
 2. Run `WinAudioSink.exe` and select **Connect** next to your phone.
 3. Play music or a video. If needed, select your PC as the phone’s media output.
 
-Hide the panel and keep listening. Switch phones or reconnect from the system tray.
+Hide the panel and keep listening. Switch phones or reconnect from the system tray. If your phone reconnects but stays silent, WinAudioSink automatically tries to restore playback on supported devices.
 
 Uses Windows’ built-in **A2DP Sink** for media playback from one device at a time. Requires Windows 10 version 2004 or later, or Windows 11.
 

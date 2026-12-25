@@ -127,6 +127,7 @@ fire_and_forget Receiver::connect(hstring id) {
             case AudioPlaybackConnectionOpenResultStatus::Success: {
                 // The state notification can lag a successful OpenAsync on Android.
                 connecting = false;
+                recovery.start(id);
                 last = id;
                 const auto status = RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"LastDevice", REG_SZ,
                                                     id.c_str(), (id.size() + 1) * sizeof(wchar_t));
@@ -154,6 +155,7 @@ fire_and_forget Receiver::connect(hstring id) {
 }
 
 void Receiver::disconnect() {
+    recovery.stop();
     connecting = false;
     active.clear();
     if (!connection) return;
