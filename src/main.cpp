@@ -7,20 +7,28 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <cstdlib>
 #include <string_view>
 #include <utility>
 
 namespace {
 constexpr wchar_t appName[] = L"WinAudioSink";
+// Keep the window class shared with earlier portable builds for single-instance activation.
 constexpr wchar_t windowClass[] = L"BluetoothReceiver.Flyout";
 constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t runName[] = L"BluetoothReceiver";
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT showMessage = WM_APP + 2;
 const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-constexpr UINT_PTR motionTimer = 1;
-constexpr int devicesPerPage = 5;
+constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+constexpr DWORD windowExStyle = WS_EX_APPWINDOW;
+constexpr int margin = 18;
+constexpr int textLeft = margin + 32;
+constexpr int headerHeight = 44;
+constexpr int rowHeight = 64;
+constexpr int footerHeight = 48;
+constexpr int navigationHeight = 40;
+constexpr int settingHeight = 48;
 enum Command {
     More = 101,
     Back,
@@ -31,19 +39,20 @@ enum Command {
     Quit,
     Open,
     Hide,
-    Dock,
+    CloseToTray,
     Previous,
     Next,
     ShowActive,
     Device = 1000
 };
-enum Face { Text, Title, Small, Icon, Symbol, CloseGlyph, Count };
+enum Face { Text, Semibold, Small, Caption, Icon, Symbol, Count };
 enum Style {
     Plain,
     DeviceName,
     Secondary,
     Accent,
     Foot,
+    OutputName,
     NormalButton,
     Link,
     Switch,
@@ -100,22 +109,18 @@ struct Panel {
     std::array<HFONT, Count> fonts{};
     Palette colors = light;
     UINT dpi = 96;
-    int width = 344, height = 164;
+    int width = 0, height = 0, inset = 0;
+    int fittedHeight = 0, manualHeight = 0;
     bool options = false;
-    int page = 0;
+    int first = 0, devicesPerPage = 1;
     int wheelDelta = 0;
     bool startup = false;
     bool automatic = readFlag(settingsKey, L"AutoConnect");
+    bool closeToTray = readFlag(settingsKey, L"CloseToTray", true);
     bool trayReady = false;
     bool background = false;
     std::vector<HWND> controls;
     HWND hovered{};
-    bool floating = false;
-    POINT destination{};
-    int slide = 0;
-    bool hiding = false;
-    ULONGLONG motionStart = 0;
-    float opacity = 0, initialOpacity = 0;
 
     int px(int n) const { return MulDiv(n, dpi, 96); }
 
@@ -133,80 +138,42 @@ struct Panel {
     }
 
     void setFonts() {
-        const int sizes[] = {14, 15, 12, 22, 16, 10};
+        const auto dc = GetDC(window);
+        const auto available = [dc](const wchar_t* name) {
+            bool found = false;
+            EnumFontFamiliesW(dc, name, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM data) {
+                *reinterpret_cast<bool*>(data) = true;
+                return 0;
+            }, reinterpret_cast<LPARAM>(&found));
+            return found;
+        };
+        const bool variable = available(L"Segoe UI Variable Text Semibold");
+        const auto icons = available(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+        ReleaseDC(window, dc);
+        const auto text = variable ? L"Segoe UI Variable Text" : L"Segoe UI";
+        // GDI maps FW_SEMIBOLD on the regular family to Bold. Select the named face.
+        const auto semibold = variable ? L"Segoe UI Variable Text Semibold" : L"Segoe UI Semibold";
+        const wchar_t* families[] = {text, semibold, text, text, icons, icons};
+        const int sizes[] = {14, 14, 13, 12, 20, 16};
         for (int i = 0; i < Count; ++i) {
             if (fonts[i]) DeleteObject(fonts[i]);
-            fonts[i] =
-                CreateFontW(-px(sizes[i]), 0, 0, 0, i == Title ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH, i >= Icon ? L"Segoe MDL2 Assets" : L"Segoe UI");
+            const int weight = i == Semibold ? FW_SEMIBOLD : FW_NORMAL;
+            fonts[i] = CreateFontW(-px(sizes[i]), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                   families[i]);
         }
     }
 
-    void place() const {
-        const int offset = static_cast<int>(std::lround(slide * (1.0f - opacity)));
-        SetWindowPos(window, HWND_TOPMOST, destination.x, destination.y + offset, px(width), px(height),
-                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    SIZE frameSize(int clientWidth, int clientHeight) const {
+        RECT rect{0, 0, px(clientWidth), px(clientHeight)};
+        AdjustWindowRectExForDpi(&rect, windowStyle, FALSE, windowExStyle, dpi);
+        return {rect.right - rect.left, rect.bottom - rect.top};
     }
 
-    void position() {
-        RECT anchor{};
-        NOTIFYICONIDENTIFIER icon{sizeof(icon)};
-        icon.hWnd = window;
-        icon.uID = tray.uID;
-        const bool located = !floating && SUCCEEDED(Shell_NotifyIconGetRect(&icon, &anchor));
-        if (!located) GetWindowRect(window, &anchor);
+    RECT workArea() const {
         MONITORINFO monitor{sizeof(monitor)};
-        GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTOPRIMARY), &monitor);
-        const auto& work = monitor.rcWork;
-        const int w = px(width), h = px(height);
-        const bool top = located && anchor.bottom <= work.top;
-        const int margin = floating ? 0 : px(12);
-        const LONG x = floating ? anchor.left : (located ? anchor.right : work.right) - w;
-        const LONG y = floating ? anchor.top : top ? work.top + margin : work.bottom - h - margin;
-        destination.x = std::clamp(x, work.left + margin, std::max(work.left + margin, work.right - w - margin));
-        destination.y = std::clamp(y, work.top + margin, std::max(work.top + margin, work.bottom - h - margin));
-        slide = floating ? 0 : px(top ? -28 : 28);
-        place();
-    }
-
-    void finishMotion() {
-        KillTimer(window, motionTimer);
-        motionStart = 0;
-        opacity = hiding ? 0.0f : 1.0f;
-        if (hiding)
-            ShowWindow(window, SW_HIDE);
-        else
-            place();
-        // Restore the normal DWM surface, including its shadow and rounded corners.
-        SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) & ~WS_EX_LAYERED);
-    }
-
-    void animate(bool hide) {
-        hiding = hide;
-        BOOL enabled = FALSE;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
-        if (!enabled || !SetTimer(window, motionTimer, 10, nullptr)) {
-            finishMotion();
-            return;
-        }
-        initialOpacity = opacity;
-        motionStart = GetTickCount64();
-        SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) | WS_EX_LAYERED);
-        SetLayeredWindowAttributes(window, 0, static_cast<BYTE>(opacity * 255), LWA_ALPHA);
-    }
-
-    void advanceMotion() {
-        const float t = static_cast<float>(GetTickCount64() - motionStart) / (hiding ? 100.0f : 167.0f);
-        if (t >= 1.0f) {
-            finishMotion();
-            return;
-        }
-        const float remaining = 1.0f - t;
-        opacity = hiding ? initialOpacity * (1.0f - t * t)
-                         : 1.0f - (1.0f - initialOpacity) * remaining * remaining * remaining;
-        if (!floating) place();
-        SetLayeredWindowAttributes(window, 0, static_cast<BYTE>(opacity * 255), LWA_ALPHA);
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+        return monitor.rcWork;
     }
 
     // Owner-drawn Win32 buttons do not consistently receive ODS_HOTLIGHT.
@@ -231,14 +198,15 @@ struct Panel {
         const bool button = style >= NormalButton;
         HWND child = GetDlgItem(window, id);
         if (!child) {
-            const DWORD kind =
-                button ? WS_TABSTOP | BS_OWNERDRAW
-                       : SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | (style == DeviceName ? SS_NOTIFY : 0);
+            const bool name = style == DeviceName || style == OutputName;
+            const DWORD align = face == Icon || face == Symbol ? SS_CENTER : SS_LEFT;
+            const DWORD kind = button ? WS_TABSTOP | BS_OWNERDRAW
+                                      : SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX | align | (name ? SS_NOTIFY : 0);
             child = CreateWindowExW(0, button ? L"BUTTON" : L"STATIC", L"", WS_CHILD | kind, 0, 0, 0, 0, window,
                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr),
                                     nullptr);
             if (button) SetWindowSubclass(child, buttonProc, 1, reinterpret_cast<DWORD_PTR>(this));
-            if (style == IconButton || style == DeviceName) {
+            if (style == IconButton || name) {
                 TOOLINFOW info{sizeof(info)};
                 info.hwnd = window;
                 info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -250,49 +218,80 @@ struct Panel {
         SetWindowLongPtrW(child, GWLP_USERDATA, style);
         SetWindowTextW(child, label.c_str());
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(fonts[face]), FALSE);
-        SetWindowPos(child, nullptr, px(x), px(y), px(w), px(h), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(child, nullptr, px(inset + x), px(y), px(w), px(h),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         controls.push_back(child);
     }
 
+    int minimumHeight() const {
+        const int body = options ? 3 * 40 : rowHeight + (audio.devices.size() > 1 ? navigationHeight : 0);
+        return headerHeight + body + footerHeight;
+    }
+
+    bool fitToContent(int count, int clientHeight) {
+        if (IsZoomed(window) || IsIconic(window)) return false;
+        // Preserve a user resize while allowing Settings to borrow room for its switches.
+        if (fittedHeight && height != fittedHeight) manualHeight = height;
+        const int rows = std::clamp(count, 1, 3);
+        const int body = options ? 3 * settingHeight : rows * rowHeight + (count > rows ? navigationHeight : 0);
+        fittedHeight = manualHeight ? std::max(manualHeight, minimumHeight()) : headerHeight + body + footerHeight;
+        if (height == fittedHeight) return false;
+
+        RECT bounds{};
+        GetWindowRect(window, &bounds);
+        const int target = bounds.bottom - bounds.top + px(fittedHeight) - clientHeight;
+        const auto top = std::min(bounds.top, workArea().bottom - target);
+        return SetWindowPos(window, nullptr, bounds.left, top, bounds.right - bounds.left, target,
+                            SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    }
+
     void layout() {
+        RECT client{};
+        GetClientRect(window, &client);
+        height = MulDiv(client.bottom, 96, dpi);
+        const int count = static_cast<int>(audio.devices.size());
+        if (fitToContent(count, client.bottom)) return; // WM_SIZE runs layout at the new height.
+        const int available = MulDiv(client.right, 96, dpi);
+        width = std::min(available, 820);
+        inset = (available - width) / 2;
         auto old = std::exchange(controls, {});
-        const auto dc = GetDC(window);
-        const auto previousFont = SelectObject(dc, fonts[Small]);
-        SIZE outputSize{};
-        GetTextExtentPoint32W(dc, audio.output.c_str(), static_cast<int>(audio.output.size()), &outputSize);
-        SelectObject(dc, previousFont);
-        ReleaseDC(window, dc);
-        width = std::clamp(MulDiv(outputSize.cx, 96, dpi) + 176, 364, 454);
-        control(Hide, L"Hide to tray", width - 46, 0, 46, 40, IconButton);
+        const int footer = height - footerHeight;
+        const int linkY = footer + (footerHeight - 32) / 2;
+        const int linkRight = width - margin + 8;
         if (options) {
-            height = 202;
-            control(Back, L"Back", 6, 4, 34, 32, IconButton);
-            control(10, L"Settings", 46, 0, 180, 40, Plain, Title);
-            control(Login, L"Start at sign-in", 8, 48, width - 16, 48, Switch);
-            control(AutoConnect, L"Connect to last device on startup", 8, 98, width - 16, 48, Switch);
-            control(Pair, L"Bluetooth settings", 10, 162, 120, 34, Link);
-            control(Quit, L"Exit", width - 62, 162, 52, 34, Link);
+            const int row = std::min(54, (footer - headerHeight) / 3);
+            const int left = margin - 8;
+            const int span = width - 2 * left;
+            control(Back, L"Back", left, 8, 32, 32, IconButton);
+            control(10, L"Settings", textLeft, 14, width - textLeft - margin, 20, Plain, Semibold);
+            control(Login, L"Start at sign-in", left, headerHeight, span, row - 2, Switch);
+            control(AutoConnect, L"Connect to last device on startup", left, headerHeight + row, span, row - 2, Switch);
+            control(CloseToTray, L"Close to tray", left, headerHeight + 2 * row, span, row - 2, Switch);
+            control(Pair, L"Bluetooth settings", left, linkY, 128, 32, Link);
+            control(Quit, L"Exit", linkRight - 52, linkY, 52, 32, Link);
         } else {
-            const int count = static_cast<int>(audio.devices.size());
-            page = std::clamp(page, 0, std::max(0, count - 1) / devicesPerPage);
-            const int first = page * devicesPerPage;
+            control(11, L"Bluetooth devices", margin, 14, width - margin * 2 - 32, 20, Secondary, Semibold);
+            control(More, L"Settings", linkRight - 32, 8, 32, 32, IconButton);
+            const int space = footer - headerHeight;
+            const bool paged = count > space / rowHeight;
+            devicesPerPage = std::max(1, (space - (paged ? navigationHeight : 0)) / rowHeight);
+            first = std::min(first, std::max(0, count - 1)) / devicesPerPage * devicesPerPage;
             const int rows = std::min(devicesPerPage, count - first);
-            height = 168 + std::max(0, rows - 1) * 64;
-            control(11, appName, 18, 0, 184, 40, Plain, Title);
-            control(More, L"Settings", width - 86, 4, 34, 32, IconButton);
+            const int actionLeft = width - margin - 96;
+            const int nameWidth = actionLeft - textLeft - 12;
             if (!count) {
-                control(20, L"\uE8EA", 16, 57, 25, 36, Accent, Icon);
-                control(21, audio.scanning ? L"Looking for devices…" : L"No audio sources", 51, 54, width - 172,
-                        22, Plain);
-                control(22, audio.error.empty() ? L"Pair a phone in Windows Settings" : audio.error, 51, 76,
-                        width - 172, 19, Secondary, Small);
-                control(Pair, L"Pair device", width - 116, 59, 98, 34, PrimaryButton);
+                control(20, L"\uE8EA", margin, headerHeight, 20, rowHeight, Accent, Icon);
+                control(21, audio.scanning ? L"Looking for devices…" : L"No audio sources", textLeft,
+                        headerHeight + 13, nameWidth, 20, Plain);
+                control(22, audio.error.empty() ? L"Pair a phone in Windows Settings" : audio.error, textLeft,
+                        headerHeight + 33, nameWidth, 18, Secondary, Caption);
+                control(Pair, L"Pair device", actionLeft, headerHeight + 16, 96, 32, PrimaryButton);
             }
             bool activeVisible = false;
             for (int i = 0; i < rows; ++i) {
                 const auto& source = audio.devices[first + i];
                 const bool current = audio.active == source.id;
-                const int y = 56 + 64 * i;
+                const int y = headerHeight + rowHeight * i;
                 const int label = 200 + i * 3;
                 const wchar_t* detail = audio.failed == source.id ? audio.error.c_str() : L"Paired";
                 const wchar_t* action = audio.active.empty() ? L"Connect" : L"Switch";
@@ -302,33 +301,32 @@ struct Panel {
                     detail = audio.connecting ? L"Connecting…" : L"Connected";
                     if (!audio.error.empty()) detail = audio.error.c_str();
                 }
-                control(label, L"\uE8EA", 16, y + 3, 25, 36, current || count == 1 ? Accent : Secondary, Icon);
-                control(label + 1, source.name, 52, y, width - 180, 22, DeviceName);
-                control(label + 2, detail, 52, y + 22, width - 180, 19, current ? Accent : Secondary, Small);
-                control(Device + i, action, width - 116, y + 4, 98, 34,
+                control(label, L"\uE8EA", margin, y, 20, rowHeight, current || count == 1 ? Accent : Secondary, Icon);
+                control(label + 1, source.name, textLeft, y + 13, nameWidth, 20, DeviceName, Semibold);
+                control(label + 2, detail, textLeft, y + 33, nameWidth, 18, current ? Accent : Secondary, Caption);
+                control(Device + i, action, actionLeft, y + 16, 96, 32,
                         audio.active.empty() && count == 1 ? PrimaryButton : NormalButton);
             }
-            if (count > devicesPerPage) {
-                height += 40;
+            if (paged) {
                 const auto range = std::to_wstring(first + 1) + L"–" + std::to_wstring(first + rows) + L" of " +
                                    std::to_wstring(count);
-                control(14, range, 18, height - 86, 120, 32, Secondary, Small);
-                if (first > 0) control(Previous, L"Previous", width - 148, height - 86, 76, 32, PageButton);
-                if (first + rows < count) control(Next, L"Next", width - 70, height - 86, 62, 32, PageButton);
+                control(14, range, margin, footer - 36, 120, 32, Secondary, Small);
+                if (first > 0) control(Previous, L"Previous", linkRight - 132, footer - 36, 76, 32, PageButton);
+                if (first + rows < count) control(Next, L"Next", linkRight - 52, footer - 36, 52, 32, PageButton);
             }
-            control(12, L"\uE767", 18, height - 39, 20, 32, Foot, Symbol);
-            control(13, audio.output, 44, height - 39, width - 176, 32, Foot, Small);
+            control(12, L"\uE767", margin, linkY, 20, 32, Foot, Symbol);
+            control(13, audio.output, textLeft, linkY, linkRight - 136 - textLeft, 32, OutputName, Small);
             if (!audio.active.empty() && !activeVisible)
-                control(ShowActive, L"Show active", width - 104, height - 40, 94, 34, Link);
+                control(ShowActive, L"Show active", linkRight - 96, linkY, 96, 32, Link);
             else if (activeVisible && !audio.connecting)
-                control(Retry, L"Reconnect", width - 98, height - 40, 86, 34, Link);
+                control(Retry, L"Reconnect", linkRight - 88, linkY, 88, 32, Link);
             else if (count)
-                control(Pair, L"Bluetooth settings", width - 128, height - 40, 116, 34, Link);
+                control(Pair, L"Bluetooth settings", linkRight - 128, linkY, 128, 32, Link);
         }
         for (HWND child : old) {
             if (std::ranges::find(controls, child) != controls.end()) continue;
             const auto style = GetWindowLongPtrW(child, GWLP_USERDATA);
-            if (style == IconButton || style == DeviceName) {
+            if (style == IconButton || style == DeviceName || style == OutputName) {
                 TOOLINFOW info{sizeof(info)};
                 info.hwnd = window;
                 info.uFlags = TTF_IDISHWND;
@@ -337,7 +335,6 @@ struct Panel {
             }
             DestroyWindow(child);
         }
-        if (IsWindowVisible(window)) position();
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 
@@ -353,29 +350,30 @@ struct Panel {
         SetBkMode(dc, TRANSPARENT);
         const bool link = style == Link || style == PageButton;
         SetTextColor(dc, link ? colors.blue : colors.ink);
-        if (item.CtlID == Hide && hot) {
-            fill(dc, rect, pressed ? RGB(177, 19, 30) : RGB(196, 43, 28));
-            SetTextColor(dc, RGB(255, 255, 255));
-        } else if (style == PrimaryButton) {
+        if (style == PrimaryButton) {
             const int fade = pressed ? 24 : hot ? 12 : 0;
             const auto mix = [fade](int a, int b) { return (a * (100 - fade) + b * fade) / 100; };
             const auto ink = colors.blue;
             const auto bg = RGB(mix(GetRValue(ink), GetRValue(surface)), mix(GetGValue(ink), GetGValue(surface)),
                                 mix(GetBValue(ink), GetBValue(surface)));
-            rounded(dc, rect, px(5), bg, bg);
+            rounded(dc, rect, px(4), bg, bg);
             SetTextColor(dc, colors.onBlue);
         } else if (style == NormalButton) {
-            rounded(dc, rect, px(5), hot ? highlight : colors.button, colors.line);
+            rounded(dc, rect, px(4), hot ? highlight : colors.button, colors.line);
         } else if (hot) {
-            rounded(dc, rect, px(5), highlight, highlight);
+            rounded(dc, rect, px(4), highlight, highlight);
         }
         wchar_t label[100]{};
         GetWindowTextW(item.hwndItem, label, 100);
         SelectObject(dc, fonts[link ? Small : Text]);
         UINT flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+        if (link) {
+            flags = DT_SINGLELINE | DT_VCENTER | (options && item.CtlID == Pair ? DT_LEFT : DT_RIGHT);
+            InflateRect(&rect, -px(8), 0);
+        }
         if (style == Switch) {
-            const bool on = item.CtlID == Login ? startup : automatic;
-            const int x = rect.right - px(50), y = (rect.bottom - px(20)) / 2;
+            const bool on = item.CtlID == Login ? startup : item.CtlID == AutoConnect ? automatic : closeToTray;
+            const int x = rect.right - px(48), y = (rect.bottom - px(20)) / 2;
             rounded(dc, {x, y, x + px(40), y + px(20)}, px(10), on ? colors.blue : colors.base,
                     on ? colors.blue : colors.sub);
             const int radius = px(hot ? 7 : 6);
@@ -383,11 +381,11 @@ struct Panel {
             const auto dot = on ? colors.onBlue : colors.sub;
             rounded(dc, {cx - radius, cy - radius, cx + radius, cy + radius}, radius, dot, dot);
             flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT;
-            rect.left = px(10);
+            rect.left = px(8);
         }
         if (style == IconButton) {
-            SelectObject(dc, fonts[item.CtlID == Hide ? CloseGlyph : Symbol]);
-            label[0] = item.CtlID == Hide ? L'\uE8BB' : item.CtlID == More ? L'\uE713' : L'\uE72B';
+            SelectObject(dc, fonts[Symbol]);
+            label[0] = item.CtlID == More ? L'\uE713' : L'\uE72B';
             label[1] = 0;
         }
         DrawTextW(dc, label, -1, &rect, flags);
@@ -412,13 +410,12 @@ struct Panel {
     }
 
     void show() {
-        const bool reveal = !IsWindowVisible(window) || hiding;
-        options = false;
-        layout();
-        if (reveal) {
-            position();
-            animate(false);
-            ShowWindow(window, SW_SHOW);
+        if (IsIconic(window)) {
+            ShowWindow(window, SW_RESTORE);
+        } else if (!IsWindowVisible(window)) {
+            layout();
+            // A background launch can supply SW_HIDE for the first call to ShowWindow.
+            SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
         }
         SetForegroundWindow(window);
         SendMessageW(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
@@ -427,11 +424,10 @@ struct Panel {
 
     void menu() {
         HMENU popup = CreatePopupMenu();
-        if (IsWindowVisible(window))
+        if (IsWindowVisible(window) && !IsIconic(window))
             AppendMenuW(popup, MF_STRING, Hide, L"Hide to tray");
         else
             AppendMenuW(popup, MF_STRING, Open, L"Show WinAudioSink");
-        if (floating) AppendMenuW(popup, MF_STRING, Dock, L"Return to taskbar");
         AppendMenuW(popup, MF_STRING, Pair, L"Bluetooth settings");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, Quit, L"Exit");
@@ -447,7 +443,7 @@ struct Panel {
 
     void command(int id) {
         if (id >= Device) {
-            const size_t i = page * devicesPerPage + id - Device;
+            const size_t i = first + id - Device;
             if (i >= audio.devices.size()) return;
             if (audio.devices[i].id == audio.active) {
                 audio.disconnect();
@@ -461,25 +457,21 @@ struct Panel {
         case ShowActive: {
             const auto active = std::ranges::find(audio.devices, audio.active, &Source::id);
             if (active != audio.devices.end()) {
-                page = static_cast<int>(active - audio.devices.begin()) / devicesPerPage;
+                first = static_cast<int>(active - audio.devices.begin());
                 layout();
             }
             return;
         }
         case Previous:
         case Next:
-            page += id == Next ? 1 : -1;
+            first = std::max(0, first + (id == Next ? devicesPerPage : -devicesPerPage));
             layout();
             return;
         case Open:
             show();
             return;
         case Hide:
-            if (!hiding && IsWindowVisible(window)) animate(true);
-            return;
-        case Dock:
-            floating = false;
-            position();
+            ShowWindow(window, trayReady ? SW_HIDE : SW_MINIMIZE);
             return;
         case Quit:
             DestroyWindow(window);
@@ -487,7 +479,7 @@ struct Panel {
         case Pair:
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-settings:bluetooth", nullptr,
                                                         nullptr, SW_SHOWNORMAL)) <= 32)
-            MessageBoxW(window, L"Couldn't open Bluetooth settings.", appName, MB_ICONWARNING);
+                MessageBoxW(window, L"Couldn't open Bluetooth settings.", appName, MB_ICONWARNING);
             return;
         case Retry:
             if (!audio.active.empty()) audio.connect(audio.active);
@@ -516,13 +508,16 @@ struct Panel {
                 MessageBoxW(window, L"Couldn't change the sign-in setting.", appName, MB_ICONWARNING);
             break;
         }
-        case AutoConnect: {
-            DWORD enabled = !automatic;
-            if (RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"AutoConnect", REG_DWORD, &enabled,
+        case AutoConnect:
+        case CloseToTray: {
+            auto& flag = id == AutoConnect ? automatic : closeToTray;
+            const auto name = id == AutoConnect ? L"AutoConnect" : L"CloseToTray";
+            const DWORD enabled = !flag;
+            if (RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, name, REG_DWORD, &enabled,
                                 sizeof(enabled)) == ERROR_SUCCESS)
-                automatic = !automatic;
+                flag = !flag;
             else
-                MessageBoxW(window, L"Couldn't save the connection setting.", appName, MB_ICONWARNING);
+                MessageBoxW(window, L"Couldn't save the setting.", appName, MB_ICONWARNING);
             break;
         }
         default:
@@ -538,7 +533,7 @@ struct Panel {
         }
         switch (message) {
         case WM_MOUSEWHEEL:
-            if (!options && audio.devices.size() > devicesPerPage) {
+            if (!options && static_cast<int>(audio.devices.size()) > devicesPerPage) {
                 wheelDelta += GET_WHEEL_DELTA_WPARAM(w);
                 if (std::abs(wheelDelta) >= WHEEL_DELTA) {
                     command(wheelDelta < 0 ? Next : Previous);
@@ -547,40 +542,23 @@ struct Panel {
                 return 0;
             }
             break;
-        case WM_TIMER:
-            if (w == motionTimer && motionStart) advanceMotion();
+        case WM_GETMINMAXINFO: {
+            const auto size = frameSize(436, minimumHeight());
+            reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = {size.cx, size.cy};
             return 0;
-        case WM_NCHITTEST: {
-            POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-            ScreenToClient(window, &point);
-            if (point.y >= 0 && point.y < px(44)) {
-                const auto child = ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE);
-                if (child == window || (child && GetWindowLongPtrW(child, GWLP_USERDATA) != IconButton))
-                    return HTCAPTION;
-            }
-            break;
         }
-        case WM_NCLBUTTONDBLCLK:
-            if (w == HTCAPTION) command(Dock);
-            return 0;
-        case WM_ENTERSIZEMOVE:
-            if (motionStart) finishMotion();
-            return 0;
-        case WM_MOVING:
-            floating = true;
-            return TRUE;
-        case WM_EXITSIZEMOVE:
-        case WM_DISPLAYCHANGE:
-            position();
+        case WM_SIZE:
+            if (w != SIZE_MINIMIZED) layout();
             return 0;
         case WM_COMMAND:
-            if (LOWORD(w) == IDCANCEL)
-                SendMessageW(window, WM_CLOSE, 0, 0);
-            else if (HIWORD(w) == BN_CLICKED)
+            if (LOWORD(w) == IDCANCEL) {
+                if (options) command(Back);
+            } else if (HIWORD(w) == BN_CLICKED) {
                 command(LOWORD(w));
+            }
             return 0;
         case WM_CLOSE:
-            command(Hide);
+            command(closeToTray ? Hide : Quit);
             return 0;
         case WM_NOTIFY: {
             const auto info = reinterpret_cast<NMHDR*>(l);
@@ -593,10 +571,9 @@ struct Panel {
         case WM_CTLCOLORSTATIC: {
             auto dc = reinterpret_cast<HDC>(w);
             auto style = GetWindowLongPtrW(reinterpret_cast<HWND>(l), GWLP_USERDATA);
-            SetTextColor(dc, style == Plain || style == DeviceName ? colors.ink
-                             : style == Accent                     ? colors.blue
-                                                                   : colors.sub);
-            SetDCBrushColor(dc, style == Foot ? colors.footer : colors.base);
+            const bool muted = style == Secondary || style == Foot || style == OutputName;
+            SetTextColor(dc, style == Accent ? colors.blue : muted ? colors.sub : colors.ink);
+            SetDCBrushColor(dc, style == Foot || style == OutputName ? colors.footer : colors.base);
             SetBkMode(dc, TRANSPARENT);
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
@@ -611,23 +588,21 @@ struct Panel {
             RECT r;
             GetClientRect(window, &r);
             fill(dc, r, colors.base);
-            r.top = px(height - 47);
+            r.top = px(height - footerHeight);
             fill(dc, r, colors.line);
             r.top++;
             fill(dc, r, colors.footer);
             EndPaint(window, &paint);
             return 0;
         }
-        case WM_DPICHANGED:
+        case WM_DPICHANGED: {
             dpi = HIWORD(w);
-            if (floating) {
-                const auto& bounds = *reinterpret_cast<const RECT*>(l);
-                SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
-                             bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
             setFonts();
-            layout();
+            const auto& bounds = *reinterpret_cast<const RECT*>(l);
+            SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                         bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
+        }
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
             theme();
@@ -641,7 +616,7 @@ struct Panel {
             switch (LOWORD(l)) {
             case NIN_SELECT:
             case NIN_KEYSELECT:
-                command(IsWindowVisible(window) && !hiding ? Hide : Open);
+                show();
                 break;
             case WM_CONTEXTMENU:
                 menu();
@@ -662,15 +637,14 @@ struct Panel {
         cls.lpszClassName = windowClass;
         cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-        cls.style = CS_DROPSHADOW | CS_DBLCLKS;
         cls.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM w, LPARAM l) -> LRESULT {
             const auto self = reinterpret_cast<Panel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             if (!self) return DefWindowProcW(hwnd, msg, w, l);
             return self->handle(msg, w, l);
         };
         winrt::check_bool(RegisterClassW(&cls));
-        window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, windowClass, appName,
-                                 WS_POPUP | WS_CLIPCHILDREN, 0, 0, 344, 164, nullptr, nullptr, instance, nullptr);
+        window = CreateWindowExW(windowExStyle, windowClass, appName, windowStyle, CW_USEDEFAULT, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, instance, nullptr);
         winrt::check_pointer(window);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         INITCOMMONCONTROLSEX common{sizeof(common), ICC_WIN95_CLASSES};
@@ -680,6 +654,11 @@ struct Panel {
         dpi = GetDpiForWindow(window);
         setFonts();
         theme();
+        const auto work = workArea();
+        const auto size = frameSize(464, minimumHeight());
+        SetWindowPos(window, nullptr, work.left + (work.right - work.left - size.cx) / 2,
+                     work.top + (work.bottom - work.top - size.cy) / 2, size.cx, size.cy,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         startup = RegGetValueW(HKEY_CURRENT_USER, runKey, runName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) ==
                   ERROR_SUCCESS;
         tray.hWnd = window;
@@ -688,7 +667,7 @@ struct Panel {
         tray.uCallbackMessage = trayMessage;
         updateTray(true);
         audio.changed = [this] {
-            if (IsWindowVisible(window)) layout();
+            if (IsWindowVisible(window) && !IsIconic(window)) layout();
             updateTray();
         };
         audio.start(automatic);
@@ -696,7 +675,7 @@ struct Panel {
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-                command(Hide);
+                if (options) command(Back);
                 continue;
             }
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd != window) {
