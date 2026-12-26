@@ -4,7 +4,7 @@
 
 Play phone audio through your PC’s speakers or headphones. No phone app required.
 
-**Windows x64** · [Installer](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink-Setup.exe) (186 KiB) · [Portable EXE](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) (288 KiB) · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
+**Windows x64** · [Installer](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink-Setup.exe) (185 KiB) · [Portable EXE](https://github.com/the0cp/WinAudioSink/releases/latest/download/WinAudioSink.exe) (286 KiB) · [Release notes & SHA-256](https://github.com/the0cp/WinAudioSink/releases/latest)
 
 <p align="center">
   <img src="images/light.png" width="396" alt="WinAudioSink in light mode showing two paired phones">
@@ -17,7 +17,9 @@ Play phone audio through your PC’s speakers or headphones. No phone app requir
 2. Open **WinAudioSink** from the Start menu or run the portable EXE. Select **Connect** next to your phone.
 3. Play music or a video. If needed, select your PC as the phone’s media output.
 
-Hide the panel and keep listening. Switch phones or reconnect from the system tray. If your phone reconnects but stays silent, WinAudioSink automatically tries to restore playback on supported devices.
+The resizable window fits your paired devices. Minimize it to the taskbar or close it to the system tray to keep listening. To quit on close, turn off **Settings → Close to tray**.
+
+If your phone reconnects but stays silent, WinAudioSink automatically tries to restore playback on supported devices.
 
 Uses Windows’ built-in **A2DP Sink** for media playback from one device at a time. Requires Windows 10 version 2004 or later, or Windows 11.
 
